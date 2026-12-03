@@ -1,11 +1,13 @@
 import os
 import re
+import sys
 import time
+import traceback
 import streamlit as st
 
 try:
     for k, v in st.secrets.items():
-        if isinstance(v, str):
+        if isinstance(v, str) and v.strip():
             os.environ[k] = v.strip()
 except Exception:
     pass
@@ -309,25 +311,8 @@ details summary {
 
 # ── Helper: format API / pipeline errors cleanly ──────────────────────────────
 def _format_pipeline_error(stage: str, exc: Exception) -> str:
-    msg = str(exc)
-    lower = msg.lower()
-    if isinstance(exc, ValueError):
-        return f"{stage} configuration error: {msg}"
-    if "tavily" in lower:
-        return f"{stage} web search error: {msg[:240]}"
-    if "402" in msg or "billing" in lower or "insufficient_quota" in lower or "credits" in lower:
-        return (
-            f"{stage} failed due to provider billing/quota limits "
-            f"({type(exc).__name__}: {msg[:200]}). "
-            "Check your API credits or switch providers in Streamlit Secrets / .env."
-        )
-    if "429" in msg or "rate_limit" in lower or "rate limit" in lower or "resource_exhausted" in lower or "quota" in lower:
-        return f"{stage} hit a temporary API rate/quota limit ({type(exc).__name__}: {msg[:200]}). Please wait a moment and try again."
-    if "401" in msg or "invalid_api_key" in lower or "authentication" in lower or "unauthorized" in lower:
-        return f"{stage} failed authentication. Verify your API key in Streamlit Secrets or .env."
-    if "timeout" in lower or "connection" in lower:
-        return f"{stage} encountered a network/timeout error. Please try again."
-    return f"{stage} failed ({type(exc).__name__}): {msg[:300]}"
+    traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+    return f"{stage} failed — {type(exc).__name__}: {exc}"
 
 
 def _run_stage(stage_name: str, spinner_text: str, fn, *, non_fatal: bool = False):
@@ -341,10 +326,11 @@ def _run_stage(stage_name: str, spinner_text: str, fn, *, non_fatal: bool = Fals
                 if attempt == 0 and "tool_use_failed" in str(exc):
                     continue
                 break
+        assert last_exc is not None
         formatted = _format_pipeline_error(stage_name, last_exc)
         if non_fatal:
             st.session_state.warning = (
-                f"{formatted} Showing the generated research report without critic review."
+                f"{formatted} (Showing the generated research report without critic review.)"
             )
             return None
         st.session_state.running = False
@@ -489,8 +475,8 @@ if st.session_state.running and not st.session_state.done:
     render_pipeline_cards(results, active_step="search")
 
     def _step_search():
-        def _invoke(provider):
-            search_agent = build_search_agent(provider)
+        def _invoke(provider, model=None):
+            search_agent = build_search_agent(provider, model=model)
             sr = search_agent.invoke(
                 {"messages": [("user", f"Find recent, reliable and detailed information about: {topic_val}. Include full source URLs.")]},
                 {"recursion_limit": 12},
@@ -511,8 +497,8 @@ if st.session_state.running and not st.session_state.done:
         ))
         url_block = "\n".join(found_urls[:5]) if found_urls else results["search"][:2000]
 
-        def _invoke(provider):
-            reader_agent = build_reader_agent(provider)
+        def _invoke(provider, model=None):
+            reader_agent = build_reader_agent(provider, model=model)
             rr = reader_agent.invoke(
                 {
                     "messages": [(

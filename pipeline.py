@@ -17,8 +17,8 @@ def run_research_pipeline(topic:str)->dict:
   print("step 1 - search agent is  working ...")
   print("="*50)
 
-  def _run_search(provider):
-    search_agent = build_search_agent(provider)
+  def _run_search(provider, model=None):
+    search_agent = build_search_agent(provider, model=model)
     return search_agent.invoke(
       {"messages": [("user", f"Find recent, reliable and detailed information about : {topic}. Include full source URLs.")]},
       {"recursion_limit": 12},
@@ -38,8 +38,8 @@ def run_research_pipeline(topic:str)->dict:
   ))
   url_block = "\n".join(found_urls[:5]) if found_urls else state["search_results"][:2000]
 
-  def _run_reader(provider):
-    reader_agent = build_reader_agent(provider)
+  def _run_reader(provider, model=None):
+    reader_agent = build_reader_agent(provider, model=model)
     return reader_agent.invoke(
       {
         "messages": [(
