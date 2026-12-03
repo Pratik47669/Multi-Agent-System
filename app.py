@@ -1,6 +1,15 @@
+import os
 import re
 import time
 import streamlit as st
+
+try:
+    for k, v in st.secrets.items():
+        if isinstance(v, str):
+            os.environ[k] = v.strip()
+except Exception:
+    pass
+
 from agents import (
     build_reader_agent,
     build_search_agent,
@@ -304,13 +313,16 @@ def _format_pipeline_error(stage: str, exc: Exception) -> str:
     lower = msg.lower()
     if isinstance(exc, ValueError):
         return f"{stage} configuration error: {msg}"
+    if "tavily" in lower:
+        return f"{stage} web search error: {msg[:240]}"
     if "402" in msg or "billing" in lower or "insufficient_quota" in lower or "credits" in lower:
         return (
-            f"{stage} failed due to provider billing/quota limits. "
+            f"{stage} failed due to provider billing/quota limits "
+            f"({type(exc).__name__}: {msg[:200]}). "
             "Check your API credits or switch providers in Streamlit Secrets / .env."
         )
     if "429" in msg or "rate_limit" in lower or "rate limit" in lower or "resource_exhausted" in lower or "quota" in lower:
-        return f"{stage} hit a temporary API rate/quota limit. Please wait a moment and try again."
+        return f"{stage} hit a temporary API rate/quota limit ({type(exc).__name__}: {msg[:200]}). Please wait a moment and try again."
     if "401" in msg or "invalid_api_key" in lower or "authentication" in lower or "unauthorized" in lower:
         return f"{stage} failed authentication. Verify your API key in Streamlit Secrets or .env."
     if "timeout" in lower or "connection" in lower:

@@ -1,6 +1,15 @@
-from agents import build_reader_agent, build_search_agent, critic_chain, extract_text, writer_chain
+import re
 
-def run_research_pipeline(topic:str)->str:
+from agents import (
+    build_reader_agent,
+    build_search_agent,
+    critic_chain,
+    extract_text,
+    invoke_with_provider_fallback,
+    writer_chain,
+)
+
+def run_research_pipeline(topic:str)->dict:
   state = {}
 
   #search agent working
@@ -8,11 +17,14 @@ def run_research_pipeline(topic:str)->str:
   print("step 1 - search agent is  working ...")
   print("="*50)
 
-  search_agent = build_search_agent()
-  search_result = search_agent.invoke({
-    "messages":[("user", f"Find recent, reliable and detailed information about : {topic}")]
-  })
+  def _run_search(provider):
+    search_agent = build_search_agent(provider)
+    return search_agent.invoke(
+      {"messages": [("user", f"Find recent, reliable and detailed information about : {topic}. Include full source URLs.")]},
+      {"recursion_limit": 12},
+    )
 
+  search_result = invoke_with_provider_fallback(_run_search)
   state["search_results"] = extract_text(search_result['messages'][-1])
   print("\n search result",state['search_results'])
 
@@ -21,15 +33,26 @@ def run_research_pipeline(topic:str)->str:
   print("step 2 - Reader agent is scraping top resorces ...")
   print("="*50)
 
-  reader_agent = build_reader_agent()
-  reader_result = reader_agent.invoke({
-        "messages": [("user",
-            f"Based on the following search results about '{topic}', "
-            f"pick the most relevant URL and scrape it for deeper content.\n\n"
-            f"Search Results:\n{state['search_results'][:800]}"
-        )]
-    })
+  found_urls = list(dict.fromkeys(
+    u.rstrip(".,;)]】>\"'") for u in re.findall(r"https?://[^\s\)\]>\"'】]+", state["search_results"])
+  ))
+  url_block = "\n".join(found_urls[:5]) if found_urls else state["search_results"][:2000]
 
+  def _run_reader(provider):
+    reader_agent = build_reader_agent(provider)
+    return reader_agent.invoke(
+      {
+        "messages": [(
+          "user",
+          f"Based on the search about '{topic}', pick the single most relevant URL "
+          f"from the list below and call scrape_url once to extract deeper content.\n\n"
+          f"Candidate URLs:\n{url_block}",
+        )]
+      },
+      {"recursion_limit": 12},
+    )
+
+  reader_result = invoke_with_provider_fallback(_run_reader)
   state['scraped_content'] = extract_text(reader_result['messages'][-1])
 
   print("\nscraped content\n", state['scraped_content'])

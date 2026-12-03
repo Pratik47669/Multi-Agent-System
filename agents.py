@@ -62,7 +62,7 @@ def _provider_order() -> tuple[str, ...]:
     return _ALL_PROVIDERS
 
 
-def _build_llm_for_provider(provider: str):
+def _build_llm_for_provider(provider: str, max_retries: int = 1):
     if provider == "gemini":
         api_key = get_secret("GEMINI_API_KEY") or get_secret("GOOGLE_API_KEY")
         if not api_key:
@@ -71,8 +71,8 @@ def _build_llm_for_provider(provider: str):
         return ChatGoogleGenerativeAI(
             model=model,
             google_api_key=api_key,
-            max_retries=2,
-            timeout=60,
+            max_retries=max_retries,
+            timeout=45,
         )
 
     cfg = _OPENAI_COMPAT_PROVIDERS[provider]
@@ -84,8 +84,8 @@ def _build_llm_for_provider(provider: str):
         "model": model,
         "api_key": api_key,
         "temperature": 0.2,
-        "max_retries": 2,
-        "timeout": 60,
+        "max_retries": max_retries,
+        "timeout": 45,
     }
     if cfg["base_url"]:
         kwargs["base_url"] = cfg["base_url"]
@@ -111,14 +111,15 @@ def get_configured_providers() -> list[str]:
 
 def get_llm(provider: str | None = None):
     """Resolve a working chat model from Streamlit Secrets or environment variables."""
+    retries = 0 if len(get_configured_providers()) > 1 else 1
     if provider:
-        llm = _build_llm_for_provider(provider)
+        llm = _build_llm_for_provider(provider, max_retries=retries)
         if llm is None:
             raise ValueError(f"API key for provider '{provider}' is not configured.")
         return llm
 
     for candidate in get_configured_providers():
-        llm = _build_llm_for_provider(candidate)
+        llm = _build_llm_for_provider(candidate, max_retries=retries)
         if llm is not None:
             return llm
 
@@ -130,11 +131,16 @@ def get_llm(provider: str | None = None):
 
 def _is_fallback_worthy_error(exc: Exception) -> bool:
     msg = str(exc).lower()
+    if "tavily" in msg:
+        return False
     markers = (
         "429",
         "402",
         "401",
+        "403",
         "404",
+        "500",
+        "503",
         "resource_exhausted",
         "quota",
         "rate_limit",
@@ -142,7 +148,9 @@ def _is_fallback_worthy_error(exc: Exception) -> bool:
         "billing",
         "credits",
         "insufficient_quota",
+        "permission",
         "tool_use_failed",
+        "decommissioned",
     )
     return any(m in msg for m in markers)
 
