@@ -1,6 +1,7 @@
-import streamlit as st
+import re
 import time
-from agents import build_reader_agent, build_search_agent, writer_chain, critic_chain
+import streamlit as st
+from agents import build_reader_agent, build_search_agent, critic_chain, extract_text, writer_chain
 
 # ── Page config ──────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -290,31 +291,52 @@ details summary {
 """, unsafe_allow_html=True)
 
 
-# ── Helper: render a step card ────────────────────────────────────────────────
-def step_card(num: str, title: str, state: str, desc: str = ""):
-    status_map = {
-        "waiting": ("WAITING", "status-waiting"),
-        "running": ("● RUNNING", "status-running"),
-        "done":    ("✓ DONE",   "status-done"),
-    }
-    label, cls = status_map.get(state, ("", ""))
-    card_cls = {"running": "active", "done": "done"}.get(state, "")
-    st.markdown(f"""
-    <div class="step-card {card_cls}">
-        <div class="step-header">
-            <span class="step-num">{num}</span>
-            <span class="step-title">{title}</span>
-            <span class="step-status {cls}">{label}</span>
-        </div>
-        {"<div style='font-size:0.82rem;color:#706860;margin-top:0.3rem;'>"+desc+"</div>" if desc else ""}
-    </div>
-    """, unsafe_allow_html=True)
+# ── Helper: format API / pipeline errors cleanly ──────────────────────────────
+def _format_pipeline_error(stage: str, exc: Exception) -> str:
+    msg = str(exc)
+    lower = msg.lower()
+    if isinstance(exc, ValueError):
+        return f"{stage} configuration error: {msg}"
+    if "402" in msg or "billing" in lower or "insufficient_quota" in lower or "credits" in lower:
+        return (
+            f"{stage} failed due to provider billing/quota limits. "
+            "Check your API credits or switch providers in Streamlit Secrets / .env."
+        )
+    if "429" in msg or "rate_limit" in lower or "rate limit" in lower:
+        return f"{stage} hit a temporary API rate limit. Please wait a moment and try again."
+    if "401" in msg or "invalid_api_key" in lower or "authentication" in lower or "unauthorized" in lower:
+        return f"{stage} failed authentication. Verify your API key in Streamlit Secrets or .env."
+    if "timeout" in lower or "connection" in lower:
+        return f"{stage} encountered a network/timeout error. Please try again."
+    return f"{stage} failed ({type(exc).__name__}): {msg[:300]}"
+
+
+def _run_stage(stage_name: str, spinner_text: str, fn):
+    with st.spinner(spinner_text):
+        last_exc = None
+        for attempt in range(2):
+            try:
+                return fn()
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0 and "tool_use_failed" in str(exc):
+                    continue
+                break
+        st.session_state.running = False
+        st.session_state.done = False
+        st.session_state.error = _format_pipeline_error(stage_name, last_exc)
+        st.rerun()
 
 
 # ── Session state init ────────────────────────────────────────────────────────
-for key in ("results", "running", "done"):
+for key in ("results", "running", "done", "error"):
     if key not in st.session_state:
-        st.session_state[key] = {} if key == "results" else False
+        if key == "results":
+            st.session_state[key] = {}
+        elif key == "error":
+            st.session_state[key] = None
+        else:
+            st.session_state[key] = False
 
 
 # ── Hero ──────────────────────────────────────────────────────────────────────
@@ -368,30 +390,52 @@ with col_input:
 
 with col_pipeline:
     st.markdown('<div class="section-heading">Pipeline</div>', unsafe_allow_html=True)
+    pipeline_placeholder = st.empty()
 
-    r = st.session_state.results
-    done = st.session_state.done
 
-    def s(step):
-        if not r:
-            return "waiting"
-        steps = ["search", "reader", "writer", "critic"]
-        idx = steps.index(step)
-        completed = list(r.keys())
-        # figure out which steps are done
-        if step in r:
+def render_pipeline_cards(results_dict: dict, active_step: str | None = None):
+    steps = ["search", "reader", "writer", "critic"]
+
+    def state_for(step: str) -> str:
+        if step in results_dict:
             return "done"
-        # which step is running now (first not in r)
-        if st.session_state.running:
-            for i, k in enumerate(steps):
-                if k not in r:
+        if active_step == step:
+            return "running"
+        if st.session_state.running and not active_step:
+            for k in steps:
+                if k not in results_dict:
                     return "running" if k == step else "waiting"
         return "waiting"
 
-    step_card("01", "Search Agent",  s("search"), "Gathers recent web information")
-    step_card("02", "Reader Agent",  s("reader"), "Scrapes & extracts deep content")
-    step_card("03", "Writer Chain",  s("writer"), "Drafts the full research report")
-    step_card("04", "Critic Chain",  s("critic"), "Reviews & scores the report")
+    def card_html(num: str, title: str, state: str, desc: str) -> str:
+        status_map = {
+            "waiting": ("WAITING", "status-waiting"),
+            "running": ("● RUNNING", "status-running"),
+            "done": ("✓ DONE", "status-done"),
+        }
+        label, cls = status_map.get(state, ("", ""))
+        card_cls = {"running": "active", "done": "done"}.get(state, "")
+        return (
+            f'<div class="step-card {card_cls}">'
+            f'<div class="step-header">'
+            f'<span class="step-num">{num}</span>'
+            f'<span class="step-title">{title}</span>'
+            f'<span class="step-status {cls}">{label}</span>'
+            f'</div>'
+            f'<div style="font-size:0.82rem;color:#706860;margin-top:0.3rem;">{desc}</div>'
+            f'</div>'
+        )
+
+    html = (
+        card_html("01", "Search Agent", state_for("search"), "Gathers recent web information")
+        + card_html("02", "Reader Agent", state_for("reader"), "Scrapes & extracts deep content")
+        + card_html("03", "Writer Chain", state_for("writer"), "Drafts the full research report")
+        + card_html("04", "Critic Chain", state_for("critic"), "Reviews & scores the report")
+    )
+    pipeline_placeholder.markdown(html, unsafe_allow_html=True)
+
+
+render_pipeline_cards(st.session_state.results)
 
 
 # ── Run pipeline ──────────────────────────────────────────────────────────────
@@ -400,55 +444,84 @@ if run_btn:
         st.warning("Please enter a research topic first.")
     else:
         st.session_state.results = {}
+        st.session_state.error = None
         st.session_state.running = True
         st.session_state.done = False
         st.rerun()
+
+if st.session_state.error:
+    st.error(st.session_state.error)
 
 if st.session_state.running and not st.session_state.done:
     results = {}
     topic_val = st.session_state.topic_input
 
     # ── Step 1: Search ──
-    with st.spinner("🔍  Search Agent is working…"):
+    render_pipeline_cards(results, active_step="search")
+
+    def _step_search():
         search_agent = build_search_agent()
-        sr = search_agent.invoke({
-            "messages": [("user", f"Find recent, reliable and detailed information about: {topic_val}")]
-        })
-        results["search"] = sr["messages"][-1].content
-        st.session_state.results = dict(results)
-    st.rerun() if False else None   # keep inline for now
+        sr = search_agent.invoke(
+            {"messages": [("user", f"Find recent, reliable and detailed information about: {topic_val}. Include full source URLs.")]},
+            {"recursion_limit": 12},
+        )
+        return extract_text(sr["messages"][-1])
+
+    results["search"] = _run_stage("Search Agent", "🔍  Search Agent is working…", _step_search)
+    st.session_state.results = dict(results)
 
     # ── Step 2: Reader ──
-    with st.spinner("📄  Reader Agent is scraping top resources…"):
+    render_pipeline_cards(results, active_step="reader")
+
+    def _step_reader():
+        found_urls = list(dict.fromkeys(
+            u.rstrip(".,;)]】>\"'") for u in re.findall(r"https?://[^\s\)\]>\"'】]+", results["search"])
+        ))
+        url_block = "\n".join(found_urls[:5]) if found_urls else results["search"][:2000]
         reader_agent = build_reader_agent()
-        rr = reader_agent.invoke({
-            "messages": [("user",
-                f"Based on the following search results about '{topic_val}', "
-                f"pick the most relevant URL and scrape it for deeper content.\n\n"
-                f"Search Results:\n{results['search'][:800]}"
-            )]
-        })
-        results["reader"] = rr["messages"][-1].content
-        st.session_state.results = dict(results)
+        rr = reader_agent.invoke(
+            {
+                "messages": [(
+                    "user",
+                    f"Based on the search about '{topic_val}', pick the single most relevant URL "
+                    f"from the list below and call scrape_url once to extract deeper content.\n\n"
+                    f"Candidate URLs:\n{url_block}",
+                )]
+            },
+            {"recursion_limit": 12},
+        )
+        return extract_text(rr["messages"][-1])
+
+    results["reader"] = _run_stage("Reader Agent", "📄  Reader Agent is scraping top resources…", _step_reader)
+    st.session_state.results = dict(results)
 
     # ── Step 3: Writer ──
-    with st.spinner("✍️  Writer is drafting the report…"):
+    render_pipeline_cards(results, active_step="writer")
+
+    def _step_writer():
         research_combined = (
             f"SEARCH RESULTS:\n{results['search']}\n\n"
             f"DETAILED SCRAPED CONTENT:\n{results['reader']}"
         )
-        results["writer"] = writer_chain.invoke({
+        return writer_chain.invoke({
             "topic": topic_val,
-            "research": research_combined
+            "research": research_combined,
         })
-        st.session_state.results = dict(results)
+
+    results["writer"] = _run_stage("Writer Chain", "✍️  Writer is drafting the report…", _step_writer)
+    st.session_state.results = dict(results)
 
     # ── Step 4: Critic ──
-    with st.spinner("🧐  Critic is reviewing the report…"):
-        results["critic"] = critic_chain.invoke({
+    render_pipeline_cards(results, active_step="critic")
+
+    def _step_critic():
+        return critic_chain.invoke({
             "report": results["writer"]
         })
-        st.session_state.results = dict(results)
+
+    results["critic"] = _run_stage("Critic Chain", "🧐  Critic is reviewing the report…", _step_critic)
+    st.session_state.results = dict(results)
+    render_pipeline_cards(results)
 
     st.session_state.running = False
     st.session_state.done = True
