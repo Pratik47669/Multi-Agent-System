@@ -1,7 +1,14 @@
 import re
 import time
 import streamlit as st
-from agents import build_reader_agent, build_search_agent, critic_chain, extract_text, writer_chain
+from agents import (
+    build_reader_agent,
+    build_search_agent,
+    critic_chain,
+    extract_text,
+    invoke_with_provider_fallback,
+    writer_chain,
+)
 
 # ── Page config ──────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -302,8 +309,8 @@ def _format_pipeline_error(stage: str, exc: Exception) -> str:
             f"{stage} failed due to provider billing/quota limits. "
             "Check your API credits or switch providers in Streamlit Secrets / .env."
         )
-    if "429" in msg or "rate_limit" in lower or "rate limit" in lower:
-        return f"{stage} hit a temporary API rate limit. Please wait a moment and try again."
+    if "429" in msg or "rate_limit" in lower or "rate limit" in lower or "resource_exhausted" in lower or "quota" in lower:
+        return f"{stage} hit a temporary API rate/quota limit. Please wait a moment and try again."
     if "401" in msg or "invalid_api_key" in lower or "authentication" in lower or "unauthorized" in lower:
         return f"{stage} failed authentication. Verify your API key in Streamlit Secrets or .env."
     if "timeout" in lower or "connection" in lower:
@@ -311,7 +318,7 @@ def _format_pipeline_error(stage: str, exc: Exception) -> str:
     return f"{stage} failed ({type(exc).__name__}): {msg[:300]}"
 
 
-def _run_stage(stage_name: str, spinner_text: str, fn):
+def _run_stage(stage_name: str, spinner_text: str, fn, *, non_fatal: bool = False):
     with st.spinner(spinner_text):
         last_exc = None
         for attempt in range(2):
@@ -322,18 +329,24 @@ def _run_stage(stage_name: str, spinner_text: str, fn):
                 if attempt == 0 and "tool_use_failed" in str(exc):
                     continue
                 break
+        formatted = _format_pipeline_error(stage_name, last_exc)
+        if non_fatal:
+            st.session_state.warning = (
+                f"{formatted} Showing the generated research report without critic review."
+            )
+            return None
         st.session_state.running = False
         st.session_state.done = False
-        st.session_state.error = _format_pipeline_error(stage_name, last_exc)
+        st.session_state.error = formatted
         st.rerun()
 
 
 # ── Session state init ────────────────────────────────────────────────────────
-for key in ("results", "running", "done", "error"):
+for key in ("results", "running", "done", "error", "warning"):
     if key not in st.session_state:
         if key == "results":
             st.session_state[key] = {}
-        elif key == "error":
+        elif key in ("error", "warning"):
             st.session_state[key] = None
         else:
             st.session_state[key] = False
@@ -445,12 +458,16 @@ if run_btn:
     else:
         st.session_state.results = {}
         st.session_state.error = None
+        st.session_state.warning = None
         st.session_state.running = True
         st.session_state.done = False
         st.rerun()
 
 if st.session_state.error:
     st.error(st.session_state.error)
+
+if st.session_state.warning:
+    st.warning(st.session_state.warning)
 
 if st.session_state.running and not st.session_state.done:
     results = {}
@@ -460,12 +477,15 @@ if st.session_state.running and not st.session_state.done:
     render_pipeline_cards(results, active_step="search")
 
     def _step_search():
-        search_agent = build_search_agent()
-        sr = search_agent.invoke(
-            {"messages": [("user", f"Find recent, reliable and detailed information about: {topic_val}. Include full source URLs.")]},
-            {"recursion_limit": 12},
-        )
-        return extract_text(sr["messages"][-1])
+        def _invoke(provider):
+            search_agent = build_search_agent(provider)
+            sr = search_agent.invoke(
+                {"messages": [("user", f"Find recent, reliable and detailed information about: {topic_val}. Include full source URLs.")]},
+                {"recursion_limit": 12},
+            )
+            return extract_text(sr["messages"][-1])
+
+        return invoke_with_provider_fallback(_invoke)
 
     results["search"] = _run_stage("Search Agent", "🔍  Search Agent is working…", _step_search)
     st.session_state.results = dict(results)
@@ -478,19 +498,23 @@ if st.session_state.running and not st.session_state.done:
             u.rstrip(".,;)]】>\"'") for u in re.findall(r"https?://[^\s\)\]>\"'】]+", results["search"])
         ))
         url_block = "\n".join(found_urls[:5]) if found_urls else results["search"][:2000]
-        reader_agent = build_reader_agent()
-        rr = reader_agent.invoke(
-            {
-                "messages": [(
-                    "user",
-                    f"Based on the search about '{topic_val}', pick the single most relevant URL "
-                    f"from the list below and call scrape_url once to extract deeper content.\n\n"
-                    f"Candidate URLs:\n{url_block}",
-                )]
-            },
-            {"recursion_limit": 12},
-        )
-        return extract_text(rr["messages"][-1])
+
+        def _invoke(provider):
+            reader_agent = build_reader_agent(provider)
+            rr = reader_agent.invoke(
+                {
+                    "messages": [(
+                        "user",
+                        f"Based on the search about '{topic_val}', pick the single most relevant URL "
+                        f"from the list below and call scrape_url once to extract deeper content.\n\n"
+                        f"Candidate URLs:\n{url_block}",
+                    )]
+                },
+                {"recursion_limit": 12},
+            )
+            return extract_text(rr["messages"][-1])
+
+        return invoke_with_provider_fallback(_invoke)
 
     results["reader"] = _run_stage("Reader Agent", "📄  Reader Agent is scraping top resources…", _step_reader)
     st.session_state.results = dict(results)
@@ -519,10 +543,17 @@ if st.session_state.running and not st.session_state.done:
             "report": results["writer"]
         })
 
-    results["critic"] = _run_stage("Critic Chain", "🧐  Critic is reviewing the report…", _step_critic)
-    st.session_state.results = dict(results)
-    render_pipeline_cards(results)
+    critic_output = _run_stage(
+        "Critic Chain",
+        "🧐  Critic is reviewing the report…",
+        _step_critic,
+        non_fatal=True,
+    )
+    if critic_output is not None:
+        results["critic"] = critic_output
+        st.session_state.results = dict(results)
 
+    render_pipeline_cards(results)
     st.session_state.running = False
     st.session_state.done = True
     st.rerun()

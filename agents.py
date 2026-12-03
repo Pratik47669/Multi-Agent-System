@@ -32,6 +32,7 @@ _OPENAI_COMPAT_PROVIDERS = {
 }
 
 _ALL_PROVIDERS = ("gemini", "groq", "openrouter", "openai")
+MAX_CRITIC_REPORT_CHARS = 6000
 
 
 def extract_text(message) -> str:
@@ -50,44 +51,76 @@ def extract_text(message) -> str:
     return str(content)
 
 
-def get_llm():
-    """Resolve a working chat model from Streamlit Secrets or environment variables."""
+def _provider_order() -> tuple[str, ...]:
     preferred = (get_secret("LLM_PROVIDER") or "").lower()
     if preferred and preferred not in _ALL_PROVIDERS:
         raise ValueError(
             f"Unsupported LLM_PROVIDER '{preferred}'. Choose from: {', '.join(_ALL_PROVIDERS)}."
         )
+    if preferred:
+        return (preferred,) + tuple(p for p in _ALL_PROVIDERS if p != preferred)
+    return _ALL_PROVIDERS
 
-    order = (preferred,) if preferred else _ALL_PROVIDERS
 
-    for provider in order:
-        if provider == "gemini":
-            api_key = get_secret("GEMINI_API_KEY") or get_secret("GOOGLE_API_KEY")
-            if not api_key:
-                continue
-            model = get_secret("GEMINI_MODEL", "gemini-2.5-flash")
-            return ChatGoogleGenerativeAI(
-                model=model,
-                google_api_key=api_key,
-                max_retries=2,
-                timeout=60,
-            )
-
-        cfg = _OPENAI_COMPAT_PROVIDERS[provider]
-        api_key = get_secret(cfg["secret_key"])
+def _build_llm_for_provider(provider: str):
+    if provider == "gemini":
+        api_key = get_secret("GEMINI_API_KEY") or get_secret("GOOGLE_API_KEY")
         if not api_key:
-            continue
-        model = get_secret(cfg["model_secret"], cfg["default_model"])
-        kwargs = {
-            "model": model,
-            "api_key": api_key,
-            "temperature": 0.2,
-            "max_retries": 2,
-            "timeout": 60,
-        }
-        if cfg["base_url"]:
-            kwargs["base_url"] = cfg["base_url"]
-        return ChatOpenAI(**kwargs)
+            return None
+        model = get_secret("GEMINI_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash"
+        return ChatGoogleGenerativeAI(
+            model=model,
+            google_api_key=api_key,
+            max_retries=2,
+            timeout=60,
+        )
+
+    cfg = _OPENAI_COMPAT_PROVIDERS[provider]
+    api_key = get_secret(cfg["secret_key"])
+    if not api_key:
+        return None
+    model = get_secret(cfg["model_secret"], cfg["default_model"]) or cfg["default_model"]
+    kwargs = {
+        "model": model,
+        "api_key": api_key,
+        "temperature": 0.2,
+        "max_retries": 2,
+        "timeout": 60,
+    }
+    if cfg["base_url"]:
+        kwargs["base_url"] = cfg["base_url"]
+    return ChatOpenAI(**kwargs)
+
+
+def get_configured_providers() -> list[str]:
+    """Return provider names that currently have an API key configured, in priority order."""
+    configured = []
+    for provider in _provider_order():
+        if provider == "gemini":
+            if get_secret("GEMINI_API_KEY") or get_secret("GOOGLE_API_KEY"):
+                configured.append(provider)
+        elif get_secret(_OPENAI_COMPAT_PROVIDERS[provider]["secret_key"]):
+            configured.append(provider)
+    if not configured:
+        raise ValueError(
+            "No LLM API key configured. Set GEMINI_API_KEY (recommended), GROQ_API_KEY, "
+            "OPENROUTER_API_KEY, or OPENAI_API_KEY in Streamlit Secrets or .env."
+        )
+    return configured
+
+
+def get_llm(provider: str | None = None):
+    """Resolve a working chat model from Streamlit Secrets or environment variables."""
+    if provider:
+        llm = _build_llm_for_provider(provider)
+        if llm is None:
+            raise ValueError(f"API key for provider '{provider}' is not configured.")
+        return llm
+
+    for candidate in get_configured_providers():
+        llm = _build_llm_for_provider(candidate)
+        if llm is not None:
+            return llm
 
     raise ValueError(
         "No LLM API key configured. Set GEMINI_API_KEY (recommended), GROQ_API_KEY, "
@@ -95,10 +128,57 @@ def get_llm():
     )
 
 
+def _is_fallback_worthy_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    markers = (
+        "429",
+        "402",
+        "401",
+        "404",
+        "resource_exhausted",
+        "quota",
+        "rate_limit",
+        "rate limit",
+        "billing",
+        "credits",
+        "insufficient_quota",
+        "tool_use_failed",
+    )
+    return any(m in msg for m in markers)
+
+
+def invoke_with_provider_fallback(fn_for_provider):
+    """Run fn_for_provider(provider) across configured providers on quota/rate/billing errors."""
+    providers = get_configured_providers()
+    last_exc: Exception | None = None
+    for idx, provider in enumerate(providers):
+        try:
+            return fn_for_provider(provider)
+        except Exception as exc:
+            last_exc = exc
+            has_next = idx < len(providers) - 1
+            if has_next and _is_fallback_worthy_error(exc):
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("No LLM providers configured.")
+
+
+def truncate_report_for_critic(report: str, max_chars: int = MAX_CRITIC_REPORT_CHARS) -> str:
+    """Cap very long reports passed to Critic Chain to avoid token/quota spikes."""
+    if not report or len(report) <= max_chars:
+        return report
+    return (
+        report[:max_chars].rstrip()
+        + "\n\n[... Report truncated for critic review to stay within token limits ...]"
+    )
+
+
 # 1st agent
-def build_search_agent():
+def build_search_agent(provider: str | None = None):
     return create_agent(
-        model=get_llm(),
+        model=get_llm(provider),
         tools=[web_search],
         system_prompt=(
             "You are a research search assistant. Use web_search with a non-empty string "
@@ -109,9 +189,9 @@ def build_search_agent():
 
 
 # 2nd agent
-def build_reader_agent():
+def build_reader_agent(provider: str | None = None):
     return create_agent(
-        model=get_llm(),
+        model=get_llm(provider),
         tools=[scrape_url],
         system_prompt=(
             "You are a research reader assistant. Use scrape_url with a valid string "
@@ -140,11 +220,15 @@ Be detailed, factual and professional."""),
 ])
 
 
-def build_writer_chain():
-    return writer_prompt | get_llm() | StrOutputParser()
+def build_writer_chain(provider: str | None = None):
+    return writer_prompt | get_llm(provider) | StrOutputParser()
 
 
-writer_chain = RunnableLambda(lambda inputs: build_writer_chain().invoke(inputs))
+writer_chain = RunnableLambda(
+    lambda inputs: invoke_with_provider_fallback(
+        lambda provider: build_writer_chain(provider).invoke(inputs)
+    )
+)
 
 
 # critic chain
@@ -172,8 +256,16 @@ One line verdict:
 ])
 
 
-def build_critic_chain():
-    return critic_prompt | get_llm() | StrOutputParser()
+def build_critic_chain(provider: str | None = None):
+    return critic_prompt | get_llm(provider) | StrOutputParser()
 
 
-critic_chain = RunnableLambda(lambda inputs: build_critic_chain().invoke(inputs))
+def _run_critic_with_fallback(inputs: dict) -> str:
+    report = truncate_report_for_critic(str(inputs.get("report", "")))
+    payload = {**inputs, "report": report}
+    return invoke_with_provider_fallback(
+        lambda provider: build_critic_chain(provider).invoke(payload)
+    )
+
+
+critic_chain = RunnableLambda(_run_critic_with_fallback)
